@@ -160,13 +160,13 @@ app.patch('/api/auth/password', createDpopMiddleware(redis), async (req, res, ne
         next(error);
     }
 });
-function pagination(query) {
+function pagination(query, table) {
     const limit = Number(query.limit ?? 10);
     const page = Number(query.page ?? 1);
     const sort = query.sort ?? 'nome';
     const direction = query.direction ?? 'asc';
     if (![10, 25, 50, 100].includes(limit) || !Number.isSafeInteger(page) || page < 1 ||
-        page > 21474836 || !['nome', 'created_at', 'updated_at'].includes(sort) ||
+        page > 21474836 || !['nome', 'created_at', 'updated_at', ...(table === 'media' ? ['colecao'] : [])].includes(sort) ||
         !['asc', 'desc'].includes(direction)) return null;
     return { limit, page, sort, direction };
 }
@@ -177,16 +177,24 @@ async function listRecords(req, res, table, columns, joins = '') {
         const result = await pool.query(`SELECT ${columns} FROM ${table} m ${joins} ORDER BY m.nome, m.id`);
         return res.json({ items: result.rows });
     }
-    const options = pagination(req.query);
+    const options = pagination(req.query, table);
     if (!options) return res.status(400).json({ error: 'Parâmetros de paginação ou ordenação inválidos.' });
     const { limit, page, sort, direction } = options;
+    if (req.query.search !== undefined && typeof req.query.search !== 'string') {
+        return res.status(400).json({ error: 'Termo de pesquisa inválido.' });
+    }
+    const search = (req.query.search || '').trim();
     const order = direction === 'asc' ? 'ASC' : 'DESC';
+    const orderBy = sort === 'colecao'
+        ? `c.nome ${order} NULLS LAST, m.ordem_colecao ASC NULLS LAST, m.id ASC`
+        : `m.${sort} ${order} NULLS LAST, m.id ASC`;
     const result = await pool.query(
-        `SELECT (SELECT COUNT(*)::int FROM ${table}) AS total,
+        `SELECT (SELECT COUNT(*)::int FROM ${table} m WHERE position(lower($3) IN lower(m.nome)) > 0) AS total,
             COALESCE((SELECT json_agg(record) FROM
                 (SELECT ${columns} FROM ${table} m ${joins}
-                 ORDER BY m.${sort} ${order} NULLS LAST, m.id ASC LIMIT $1 OFFSET $2) record), '[]'::json) AS items`,
-        [limit, (page - 1) * limit]
+                 WHERE position(lower($3) IN lower(m.nome)) > 0
+                 ORDER BY ${orderBy} LIMIT $1 OFFSET $2) record), '[]'::json) AS items`,
+        [limit, (page - 1) * limit, search]
     );
     return res.json({ items: result.rows[0].items, total: result.rows[0].total, page, limit });
 }
