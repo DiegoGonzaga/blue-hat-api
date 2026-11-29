@@ -7,8 +7,10 @@ const { randomBytes, scrypt: scryptCallback, timingSafeEqual } = require('crypto
 const { promisify } = require('util');
 const { createDpopMiddleware, hash: dpopHash } = require('./dpop');
 const { migrateTables } = require('./migrate-tables');
+const { createRequireAdmin, registerAdminRoutes } = require('./admin-routes');
 const scrypt = promisify(scryptCallback);
 const pool = new Pool();
+const requireAdmin = createRequireAdmin(pool);
 const redis = createClient({ url: process.env.REDIS_URL || 'redis://127.0.0.1:6379', disableOfflineQueue: true });
 redis.on('error', (error) => console.error('Redis error:', error.message));
 const app = express();
@@ -59,14 +61,14 @@ app.post('/api/auth/login', createDpopMiddleware(redis), async (req, res, next) 
         if (typeof password !== 'string' || password.length > 128 || email.length > 254) {
             return res.status(400).json({ error: 'Credenciais inválidas.' });
         }
-        const result = await pool.query('SELECT id, email, full_name AS "fullName", to_char(birth_date, \'YYYY-MM-DD\') AS "birthDate", password_hash, password_salt FROM users WHERE email = $1', [email]);
+        const result = await pool.query('SELECT id, email, full_name AS "fullName", to_char(birth_date, \'YYYY-MM-DD\') AS "birthDate", role, password_hash, password_salt FROM users WHERE email = $1', [email]);
         const user = result.rows[0];
         const hash = await scrypt(password, user?.password_salt || '00000000000000000000000000000000', 64);
         const expected = Buffer.from(user?.password_hash || '0'.repeat(128), 'hex');
         if (!timingSafeEqual(hash, expected) || !user) return res.status(401).json({ error: 'Email ou senha inválidos.' });
         req.session.regenerate((error) => {
             if (error) return next(error);
-            req.session.user = { id: user.id, email: user.email, fullName: user.fullName, birthDate: user.birthDate };
+            req.session.user = { id: user.id, email: user.email, fullName: user.fullName, birthDate: user.birthDate, role: user.role };
             const accessToken = randomBytes(32).toString('base64url');
             req.session.tokenHash = dpopHash(accessToken);
             req.session.keyThumbprint = req.dpopThumbprint;
@@ -77,7 +79,7 @@ app.post('/api/auth/login', createDpopMiddleware(redis), async (req, res, next) 
 
 app.get('/api/auth/me', createDpopMiddleware(redis), async (req, res, next) => {
     try {
-        const result = await pool.query('SELECT id, email, full_name AS "fullName", to_char(birth_date, \'YYYY-MM-DD\') AS "birthDate" FROM users WHERE id = $1', [req.session.user.id]);
+        const result = await pool.query('SELECT id, email, full_name AS "fullName", to_char(birth_date, \'YYYY-MM-DD\') AS "birthDate", role FROM users WHERE id = $1', [req.session.user.id]);
         if (!result.rowCount) return res.status(401).json({ error: 'Não autenticado.' });
         res.json({ user: result.rows[0] });
     } catch (error) {
@@ -118,7 +120,7 @@ app.patch('/api/auth/profile', createDpopMiddleware(redis), async (req, res, nex
         let updated;
         try {
             updated = await pool.query(
-                'UPDATE users SET email = $1, full_name = $2, birth_date = $3 WHERE id = $4 RETURNING id, email, full_name AS "fullName", to_char(birth_date, \'YYYY-MM-DD\') AS "birthDate"',
+                'UPDATE users SET email = $1, full_name = $2, birth_date = $3 WHERE id = $4 RETURNING id, email, full_name AS "fullName", to_char(birth_date, \'YYYY-MM-DD\') AS "birthDate", role',
                 [email, fullName === undefined ? user.full_name : fullName.trim() || null, birthDate === undefined ? user.birth_date : birthDate || null, req.session.user.id]
             );
         } catch (error) {
@@ -204,7 +206,7 @@ app.get('/api/collections', createDpopMiddleware(redis), async (req, res, next) 
     } catch (error) { next(error); }
 });
 
-app.post('/api/collections', createDpopMiddleware(redis), async (req, res, next) => {
+app.post('/api/collections', createDpopMiddleware(redis), requireAdmin, async (req, res, next) => {
     try {
         const nome = typeof req.body?.nome === 'string' ? req.body.nome.trim() : '';
         if (!nome) return res.status(400).json({ error: 'Informe um nome válido.' });
@@ -213,7 +215,7 @@ app.post('/api/collections', createDpopMiddleware(redis), async (req, res, next)
     } catch (error) { next(error); }
 });
 
-app.patch('/api/collections/:id', createDpopMiddleware(redis), async (req, res, next) => {
+app.patch('/api/collections/:id', createDpopMiddleware(redis), requireAdmin, async (req, res, next) => {
     try {
         const id = Number(req.params.id);
         const nome = typeof req.body?.nome === 'string' ? req.body.nome.trim() : '';
@@ -226,17 +228,41 @@ app.patch('/api/collections/:id', createDpopMiddleware(redis), async (req, res, 
     } catch (error) { next(error); }
 });
 
+const authorColumns = 'id, nome, to_json(data_nascimento) AS "birthDate", to_json(data_falecimento) AS "deathDate", nacionalidade AS nationality, cidade_nascimento AS "birthCity", informacoes_adicionais AS "additionalInfo", created_at, updated_at';
+
+function parseAuthorFields(body) {
+    const fields = ['birthDate', 'deathDate', 'nationality', 'birthCity', 'additionalInfo'];
+    const values = {};
+    for (const field of fields) {
+        if (!Object.prototype.hasOwnProperty.call(body || {}, field)) continue;
+        const value = body[field];
+        if (value !== null && typeof value !== 'string') return null;
+        values[field] = value?.trim() || null;
+        if ((field === 'birthDate' || field === 'deathDate') && values[field]) {
+            const date = values[field];
+            if (!/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(date) || date.startsWith('0000-')) return null;
+            const parsed = new Date(date + 'T00:00:00Z');
+            if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== date) return null;
+        }
+    }
+    return values;
+}
 app.get('/api/authors', createDpopMiddleware(redis), async (req, res, next) => {
     try {
-        await listRecords(req, res, 'autores', 'm.id, m.nome, m.created_at, m.updated_at');
+        await listRecords(req, res, 'autores', authorColumns);
     } catch (error) { next(error); }
 });
 
-app.post('/api/authors', createDpopMiddleware(redis), async (req, res, next) => {
+app.post('/api/authors', createDpopMiddleware(redis), requireAdmin, async (req, res, next) => {
     try {
         const nome = typeof req.body?.nome === 'string' ? req.body.nome.trim() : '';
         if (!nome) return res.status(400).json({ error: 'Informe um nome válido.' });
-        const result = await pool.query('INSERT INTO autores (nome) VALUES ($1) RETURNING id, nome, created_at, updated_at', [nome]);
+        const fields = parseAuthorFields(req.body);
+        if (!fields) return res.status(400).json({ error: 'Informe dados e datas válidos para o autor.' });
+        const result = await pool.query(
+            'INSERT INTO autores (nome, data_nascimento, data_falecimento, nacionalidade, cidade_nascimento, informacoes_adicionais) VALUES ($1, $2, $3, $4, $5, $6) RETURNING ' + authorColumns,
+            [nome, fields.birthDate ?? null, fields.deathDate ?? null, fields.nationality ?? null, fields.birthCity ?? null, fields.additionalInfo ?? null]
+        );
         res.status(201).json({ item: result.rows[0] });
     } catch (error) {
         if (error.code === '23505' && error.constraint === 'autores_nome_unico') {
@@ -246,14 +272,20 @@ app.post('/api/authors', createDpopMiddleware(redis), async (req, res, next) => 
     }
 });
 
-app.patch('/api/authors/:id', createDpopMiddleware(redis), async (req, res, next) => {
+app.patch('/api/authors/:id', createDpopMiddleware(redis), requireAdmin, async (req, res, next) => {
     try {
         const id = Number(req.params.id);
         const nome = typeof req.body?.nome === 'string' ? req.body.nome.trim() : '';
         if (!Number.isInteger(id) || id < 1 || id > 2147483647 || !nome) {
             return res.status(400).json({ error: 'Informe um nome válido.' });
         }
-        const result = await pool.query('UPDATE autores SET nome = $1 WHERE id = $2 RETURNING id, nome, created_at, updated_at', [nome, id]);
+        const fields = parseAuthorFields(req.body);
+        if (!fields) return res.status(400).json({ error: 'Informe dados e datas válidos para o autor.' });
+        const result = await pool.query(
+            'UPDATE autores SET nome = $1, data_nascimento = CASE WHEN $3 THEN $4::date ELSE data_nascimento END, data_falecimento = CASE WHEN $5 THEN $6::date ELSE data_falecimento END, nacionalidade = CASE WHEN $7 THEN $8::text ELSE nacionalidade END, cidade_nascimento = CASE WHEN $9 THEN $10::text ELSE cidade_nascimento END, informacoes_adicionais = CASE WHEN $11 THEN $12::text ELSE informacoes_adicionais END WHERE id = $2 RETURNING ' + authorColumns,
+            [nome, id, ...['birthDate', 'deathDate', 'nationality', 'birthCity', 'additionalInfo']
+                .flatMap(field => [Object.prototype.hasOwnProperty.call(fields, field), fields[field] ?? null])]
+        );
         if (!result.rowCount) return res.status(404).json({ error: 'Autor não encontrado.' });
         res.json({ item: result.rows[0] });
     } catch (error) {
@@ -271,7 +303,7 @@ app.get('/api/media-types', createDpopMiddleware(redis), async (req, res, next) 
     }
 });
 
-app.post('/api/media-types', createDpopMiddleware(redis), async (req, res, next) => {
+app.post('/api/media-types', createDpopMiddleware(redis), requireAdmin, async (req, res, next) => {
     try {
         const nome = typeof req.body?.nome === 'string' ? req.body.nome.trim() : '';
         if (!nome) return res.status(400).json({ error: 'Informe um nome válido.' });
@@ -281,7 +313,7 @@ app.post('/api/media-types', createDpopMiddleware(redis), async (req, res, next)
         next(error);
     }
 });
-app.patch('/api/media-types/:id', createDpopMiddleware(redis), async (req, res, next) => {
+app.patch('/api/media-types/:id', createDpopMiddleware(redis), requireAdmin, async (req, res, next) => {
     try {
         const id = Number(req.params.id);
         const nome = typeof req.body?.nome === 'string' ? req.body.nome.trim() : '';
@@ -304,7 +336,7 @@ app.get('/api/media', createDpopMiddleware(redis), async (req, res, next) => {
     }
 });
 
-app.post('/api/media', createDpopMiddleware(redis), async (req, res, next) => {
+app.post('/api/media', createDpopMiddleware(redis), requireAdmin, async (req, res, next) => {
     try {
         const nome = typeof req.body?.nome === 'string' ? req.body.nome.trim() : '';
         const tipoMedia = req.body?.tipoMedia;
@@ -332,7 +364,7 @@ app.post('/api/media', createDpopMiddleware(redis), async (req, res, next) => {
         next(error);
     }
 });
-app.patch('/api/media/:id', createDpopMiddleware(redis), async (req, res, next) => {
+app.patch('/api/media/:id', createDpopMiddleware(redis), requireAdmin, async (req, res, next) => {
     const client = await pool.connect().catch(next);
     if (!client) return;
     try {
@@ -374,6 +406,7 @@ app.patch('/api/media/:id', createDpopMiddleware(redis), async (req, res, next) 
         client.release();
     }
 });
+registerAdminRoutes(app, pool, createDpopMiddleware(redis), requireAdmin);
 require('./usage-routes').registerUsageRoutes(app, pool, createDpopMiddleware(redis));
 
 app.post('/api/auth/logout', createDpopMiddleware(redis), (req, res, next) => {
