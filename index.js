@@ -168,7 +168,7 @@ function pagination(query, table) {
     const sort = query.sort ?? 'nome';
     const direction = query.direction ?? 'asc';
     if (![10, 25, 50, 100].includes(limit) || !Number.isSafeInteger(page) || page < 1 ||
-        page > 21474836 || !['nome', 'created_at', 'updated_at', ...(table === 'media' ? ['colecao'] : [])].includes(sort) ||
+        page > 21474836 || !['nome', 'created_at', 'updated_at', ...(table === 'media' ? ['colecao', 'ordem'] : [])].includes(sort) ||
         !['asc', 'desc'].includes(direction)) return null;
     return { limit, page, sort, direction };
 }
@@ -186,17 +186,25 @@ async function listRecords(req, res, table, columns, joins = '') {
         return res.status(400).json({ error: 'Termo de pesquisa inválido.' });
     }
     const search = (req.query.search || '').trim();
+    const collection = req.query.collectionId;
+    if (table === 'media' && collection !== undefined &&
+        (typeof collection !== 'string' || !/^[1-9][0-9]*$/.test(collection) || Number(collection) > 2147483647)) {
+        return res.status(400).json({ error: 'Coleção inválida.' });
+    }
+    const collectionCondition = table === 'media' ? ' AND ($4::integer IS NULL OR m.colecao_id = $4)' : '';
     const order = direction === 'asc' ? 'ASC' : 'DESC';
-    const orderBy = sort === 'colecao'
+    const orderBy = sort === 'ordem'
+        ? 'm.ordem_colecao ' + order + ' NULLS LAST, m.nome ASC, m.id ASC'
+        : sort === 'colecao'
         ? `c.nome ${order} NULLS LAST, m.ordem_colecao ASC NULLS LAST, m.id ASC`
         : `m.${sort} ${order} NULLS LAST, m.id ASC`;
     const result = await pool.query(
-        `SELECT (SELECT COUNT(*)::int FROM ${table} m WHERE position(lower($3) IN lower(m.nome)) > 0) AS total,
+        `SELECT (SELECT COUNT(*)::int FROM ${table} m WHERE position(lower($3) IN lower(m.nome)) > 0${collectionCondition}) AS total,
             COALESCE((SELECT json_agg(record) FROM
                 (SELECT ${columns} FROM ${table} m ${joins}
-                 WHERE position(lower($3) IN lower(m.nome)) > 0
+                 WHERE position(lower($3) IN lower(m.nome)) > 0${collectionCondition}
                  ORDER BY ${orderBy} LIMIT $1 OFFSET $2) record), '[]'::json) AS items`,
-        [limit, (page - 1) * limit, search]
+        [limit, (page - 1) * limit, search, ...(table === 'media' ? [collection === undefined ? null : Number(collection)] : [])]
     );
     return res.json({ items: result.rows[0].items, total: result.rows[0].total, page, limit });
 }
@@ -330,55 +338,78 @@ app.patch('/api/media-types/:id', createDpopMiddleware(redis), requireAdmin, asy
 
 app.get('/api/media', createDpopMiddleware(redis), async (req, res, next) => {
     try {
-        await listRecords(req, res, 'media', 'm.id, m.nome, m.tipo_media, t.nome AS tipo_nome, m.autor_id, a.nome AS autor_nome, m.colecao_id, c.nome AS colecao_nome, m.ordem_colecao, m.created_at, m.updated_at', 'LEFT JOIN tipo_media t ON t.id = m.tipo_media LEFT JOIN autores a ON a.id = m.autor_id LEFT JOIN colecoes c ON c.id = m.colecao_id');
+        await listRecords(req, res, 'media', 'm.id, m.nome, m.tipo_media, t.nome AS tipo_nome, COALESCE(a.autor_ids, ARRAY[]::integer[]) AS autor_ids, a.autor_nome, m.colecao_id, c.nome AS colecao_nome, m.ordem_colecao, m.created_at, m.updated_at', 'LEFT JOIN tipo_media t ON t.id = m.tipo_media LEFT JOIN LATERAL (SELECT array_agg(au.id ORDER BY au.nome, au.id) AS autor_ids, string_agg(au.nome, chr(44) || chr(32) ORDER BY au.nome, au.id) AS autor_nome FROM media_autores ma JOIN autores au ON au.id = ma.autor_id WHERE ma.media_id = m.id) a ON true LEFT JOIN colecoes c ON c.id = m.colecao_id');
     } catch (error) {
         next(error);
     }
 });
 
+function mediaAuthorIds(body) {
+    if (body?.autorIds !== undefined) return body.autorIds;
+    if (body?.autorId !== undefined) return body.autorId === null ? [] : [body.autorId];
+    return undefined;
+}
+
+function validMediaAuthors(ids) {
+    return ids === undefined || (Array.isArray(ids) && ids.every(id => Number.isInteger(id) && id > 0 && id <= 2147483647) && new Set(ids).size === ids.length);
+}
+
+async function replaceMediaAuthors(client, mediaId, ids) {
+    await client.query('DELETE FROM media_autores WHERE media_id = $1', [mediaId]);
+    if (ids.length) await client.query('INSERT INTO media_autores (media_id, autor_id) SELECT $1, unnest($2::integer[])', [mediaId, ids]);
+}
+
 app.post('/api/media', createDpopMiddleware(redis), requireAdmin, async (req, res, next) => {
+    const client = await pool.connect().catch(next);
+    if (!client) return;
     try {
         const nome = typeof req.body?.nome === 'string' ? req.body.nome.trim() : '';
         const tipoMedia = req.body?.tipoMedia;
-        const autorId = req.body?.autorId;
+        const autorIds = mediaAuthorIds(req.body);
         const colecaoId = req.body?.colecaoId;
         const ordemColecao = req.body?.ordemColecao;
         if (!nome || !Number.isInteger(tipoMedia) || tipoMedia < 1 || tipoMedia > 2147483647 ||
-            (autorId != null && (!Number.isInteger(autorId) || autorId < 1 || autorId > 2147483647)) ||
+            !validMediaAuthors(autorIds) ||
             (colecaoId != null && (!Number.isInteger(colecaoId) || colecaoId < 1 || colecaoId > 2147483647))) {
-            return res.status(400).json({ error: 'Informe um nome válido e selecione um tipo de mídia.' });
+            return res.status(400).json({ error: 'Informe um nome válido e selecione autores e tipo de mídia válidos.' });
         }
         if ((ordemColecao != null && (!Number.isInteger(ordemColecao) || ordemColecao < 1 || ordemColecao > 2147483647)) ||
             (ordemColecao != null && colecaoId == null)) {
             return res.status(400).json({ error: 'Informe uma ordem inteira positiva para uma coleção.' });
         }
-        const result = await pool.query(
-            'INSERT INTO media (nome, tipo_media, autor_id, colecao_id, ordem_colecao) VALUES ($1, $2, $3, $4, $5) RETURNING id, nome, tipo_media, autor_id, colecao_id, ordem_colecao, created_at, updated_at',
-            [nome, tipoMedia, autorId ?? null, colecaoId ?? null, ordemColecao ?? null]
+        await client.query('BEGIN');
+        const result = await client.query(
+            'INSERT INTO media (nome, tipo_media, colecao_id, ordem_colecao) VALUES ($1, $2, $3, $4) RETURNING id, nome, tipo_media, colecao_id, ordem_colecao, created_at, updated_at',
+            [nome, tipoMedia, colecaoId ?? null, ordemColecao ?? null]
         );
-        res.status(201).json({ item: result.rows[0] });
+        await replaceMediaAuthors(client, result.rows[0].id, autorIds ?? []);
+        await client.query('COMMIT');
+        res.status(201).json({ item: { ...result.rows[0], autor_ids: autorIds ?? [] } });
     } catch (error) {
+        await client.query('ROLLBACK').catch(() => {});
         if (error.code === '23514' && error.constraint === 'media_ordem_colecao_valida') return res.status(400).json({ error: 'Informe uma ordem inteira positiva para uma coleção.' });
         if (error.code === '23503') return res.status(400).json({ error: 'O tipo de mídia, autor ou coleção selecionado não existe mais.' });
         if (error.code === '23505') return res.status(409).json({ error: 'Já existe uma mídia com este nome e tipo.' });
         next(error);
+    } finally {
+        client.release();
     }
 });
+
 app.patch('/api/media/:id', createDpopMiddleware(redis), requireAdmin, async (req, res, next) => {
     const client = await pool.connect().catch(next);
     if (!client) return;
     try {
         const id = Number(req.params.id);
         const tipoMedia = req.body?.tipoMedia;
-        const autorId = req.body?.autorId;
+        const autorIds = mediaAuthorIds(req.body);
         const colecaoId = req.body?.colecaoId;
         const ordemColecao = req.body?.ordemColecao;
         const nome = typeof req.body?.nome === 'string' ? req.body.nome.trim() : '';
         if (!Number.isInteger(id) || id < 1 || id > 2147483647 || !Number.isInteger(tipoMedia) ||
-            tipoMedia < 1 || tipoMedia > 2147483647 || !nome ||
-            (autorId != null && (!Number.isInteger(autorId) || autorId < 1 || autorId > 2147483647)) ||
+            tipoMedia < 1 || tipoMedia > 2147483647 || !nome || !validMediaAuthors(autorIds) ||
             (colecaoId != null && (!Number.isInteger(colecaoId) || colecaoId < 1 || colecaoId > 2147483647))) {
-            return res.status(400).json({ error: 'Informe um nome válido e selecione um tipo de mídia.' });
+            return res.status(400).json({ error: 'Informe um nome válido e selecione autores e tipo de mídia válidos.' });
         }
         if (ordemColecao != null && (!Number.isInteger(ordemColecao) || ordemColecao < 1 || ordemColecao > 2147483647)) {
             return res.status(400).json({ error: 'Informe uma ordem inteira positiva para uma coleção.' });
@@ -391,9 +422,12 @@ app.patch('/api/media/:id', createDpopMiddleware(redis), requireAdmin, async (re
             return res.status(matches.rowCount ? 409 : 404).json({ error: matches.rowCount ? 'O identificador da mídia não é único.' : 'Mídia não encontrada.' });
         }
         const result = await client.query(
-            'UPDATE media SET nome = $1, tipo_media = $2, autor_id = CASE WHEN $4 THEN $5 ELSE autor_id END, colecao_id = CASE WHEN $6 THEN $7 ELSE colecao_id END, ordem_colecao = CASE WHEN $8 THEN $9 WHEN $6 AND colecao_id IS DISTINCT FROM $7 THEN NULL ELSE ordem_colecao END WHERE id = $3 RETURNING id, nome, tipo_media, autor_id, colecao_id, ordem_colecao, created_at, updated_at',
-            [nome, tipoMedia, id, autorId !== undefined, autorId ?? null, colecaoId !== undefined, colecaoId ?? null, ordemColecao !== undefined, ordemColecao ?? null]
+            'UPDATE media SET nome = $1, tipo_media = $2, colecao_id = CASE WHEN $4 THEN $5 ELSE colecao_id END, ordem_colecao = CASE WHEN $6 THEN $7 WHEN $4 AND colecao_id IS DISTINCT FROM $5 THEN NULL ELSE ordem_colecao END WHERE id = $3 RETURNING id, nome, tipo_media, colecao_id, ordem_colecao, created_at, updated_at',
+            [nome, tipoMedia, id, colecaoId !== undefined, colecaoId ?? null, ordemColecao !== undefined, ordemColecao ?? null]
         );
+        if (autorIds !== undefined) await replaceMediaAuthors(client, id, autorIds);
+        const authors = await client.query('SELECT autor_id FROM media_autores WHERE media_id = $1 ORDER BY autor_id', [id]);
+        result.rows[0].autor_ids = authors.rows.map(row => row.autor_id);
         await client.query('COMMIT');
         res.json({ item: result.rows[0] });
     } catch (error) {

@@ -1,4 +1,4 @@
-const statuses = ['planned', 'reading', 'completed', 'dropped'];
+const statuses = ['planned', 'reading', 'paused', 'completed', 'dropped'];
 
 function validDate(value) {
     if (typeof value !== 'string' || !/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(value) || value.startsWith('0000-')) return false;
@@ -21,7 +21,7 @@ function registerUsageRoutes(app, pool, protect) {
                  FROM user_media u
                  JOIN media m ON m.id = u.media_id
                  LEFT JOIN tipo_media t ON t.id = m.tipo_media
-                 LEFT JOIN autores a ON a.id = m.autor_id
+                 LEFT JOIN LATERAL (SELECT string_agg(au.nome, ', ' ORDER BY au.nome, au.id) AS nome FROM media_autores ma JOIN autores au ON au.id = ma.autor_id WHERE ma.media_id = m.id) a ON true
                  LEFT JOIN colecoes c ON c.id = m.colecao_id
                  LEFT JOIN LATERAL (
                     SELECT chapter, read_date FROM reading_history

@@ -52,7 +52,13 @@ async function migrateTables(pool) {
         )`);
         const mediaExists = await client.query("SELECT to_regclass(format('%I.%I', current_schema(), 'media')) AS table_name");
         if (mediaExists.rows[0].table_name) {
-            await client.query('ALTER TABLE media ADD COLUMN IF NOT EXISTS autor_id INTEGER REFERENCES autores(id)');
+            await client.query('CREATE UNIQUE INDEX IF NOT EXISTS media_id_history_unique ON media (id)');
+            await client.query('CREATE TABLE IF NOT EXISTS media_autores (media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE, autor_id INTEGER NOT NULL REFERENCES autores(id), PRIMARY KEY (media_id, autor_id))');
+            const legacyAuthor = await client.query("SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'media' AND column_name = 'autor_id'");
+            if (legacyAuthor.rowCount) {
+                await client.query('INSERT INTO media_autores (media_id, autor_id) SELECT id, autor_id FROM media WHERE autor_id IS NOT NULL ON CONFLICT DO NOTHING');
+                await client.query('ALTER TABLE media DROP COLUMN autor_id');
+            }
             await client.query('ALTER TABLE media ADD COLUMN IF NOT EXISTS colecao_id INTEGER REFERENCES colecoes(id)');
             await client.query('ALTER TABLE media ADD COLUMN IF NOT EXISTS ordem_colecao INTEGER');
             const orderConstraint = await client.query(
@@ -68,11 +74,18 @@ async function migrateTables(pool) {
                 id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
                 user_id BIGINT NOT NULL REFERENCES users(id),
                 media_id INTEGER NOT NULL REFERENCES media(id),
-                status TEXT NOT NULL CHECK (status IN ('planned', 'reading', 'completed', 'dropped')),
+                status TEXT NOT NULL CONSTRAINT user_media_status_check CHECK (status IN ('planned', 'reading', 'paused', 'completed', 'dropped')),
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 UNIQUE (user_id, media_id)
             )`);
+            const statusConstraint = await client.query(
+                "SELECT pg_get_constraintdef(oid) AS definition FROM pg_constraint WHERE conrelid = to_regclass(format('%I.%I', current_schema(), 'user_media')) AND conname = 'user_media_status_check' AND contype = 'c'"
+            );
+            if (!statusConstraint.rowCount || !statusConstraint.rows[0].definition.includes("'paused'")) {
+                await client.query('ALTER TABLE user_media DROP CONSTRAINT IF EXISTS user_media_status_check');
+                await client.query("ALTER TABLE user_media ADD CONSTRAINT user_media_status_check CHECK (status IN ('planned', 'reading', 'paused', 'completed', 'dropped'))");
+            }
             await client.query(`CREATE TABLE IF NOT EXISTS reading_history (
                 id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
                 user_media_id BIGINT NOT NULL REFERENCES user_media(id) ON DELETE CASCADE,
