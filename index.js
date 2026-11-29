@@ -374,6 +374,8 @@ app.patch('/api/media/:id', createDpopMiddleware(redis), async (req, res, next) 
         client.release();
     }
 });
+require('./usage-routes').registerUsageRoutes(app, pool, createDpopMiddleware(redis));
+
 app.post('/api/auth/logout', createDpopMiddleware(redis), (req, res, next) => {
     req.session.destroy((error) => {
         if (error) return next(error);

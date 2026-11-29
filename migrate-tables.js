@@ -50,6 +50,28 @@ async function migrateTables(pool) {
                 await client.query('ALTER TABLE media ADD CONSTRAINT media_ordem_colecao_valida CHECK (ordem_colecao IS NULL OR (colecao_id IS NOT NULL AND ordem_colecao > 0))');
             }
         }
+        if (mediaExists.rows[0].table_name) {
+            await client.query('CREATE UNIQUE INDEX IF NOT EXISTS media_id_history_unique ON media (id)');
+            await client.query(`CREATE TABLE IF NOT EXISTS user_media (
+                id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                user_id BIGINT NOT NULL REFERENCES users(id),
+                media_id INTEGER NOT NULL REFERENCES media(id),
+                status TEXT NOT NULL CHECK (status IN ('planned', 'reading', 'completed', 'dropped')),
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                UNIQUE (user_id, media_id)
+            )`);
+            await client.query(`CREATE TABLE IF NOT EXISTS reading_history (
+                id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                user_media_id BIGINT NOT NULL REFERENCES user_media(id) ON DELETE CASCADE,
+                chapter INTEGER NOT NULL CHECK (chapter > 0),
+                read_date DATE,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )`);
+            await client.query('ALTER TABLE reading_history ALTER COLUMN read_date DROP NOT NULL');
+            await client.query('CREATE INDEX IF NOT EXISTS reading_history_entry_id_idx ON reading_history (user_media_id, id DESC)');
+            await client.query('CREATE INDEX IF NOT EXISTS reading_history_entry_date_idx ON reading_history (user_media_id, read_date DESC, id DESC)');
+        }
         const mediaTables = [];
         for (const table of ['tipo_media', 'media', 'autores', 'colecoes']) {
             const existing = await client.query(
