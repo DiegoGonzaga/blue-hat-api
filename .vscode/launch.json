@@ -1,0 +1,17 @@
+﻿{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Blue Hat API",
+      "type": "node",
+      "request": "launch",
+      "cwd": "${workspaceFolder}",
+      "program": "${workspaceFolder}/index.js",
+      "console": "integratedTerminal",
+      "skipFiles": ["<node_internals>/**"],
+      "windows": {
+        "runtimeExecutable": "${env:LOCALAPPDATA}/Temp/blue-hat-node-3a492b68-f0e8-4052-a68b-6ff148438fd3/node-v24.22.3-win-x64/node.exe"
+      }
+    }
+  ]
+}
