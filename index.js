@@ -160,6 +160,159 @@ app.patch('/api/auth/password', createDpopMiddleware(redis), async (req, res, ne
         next(error);
     }
 });
+function pagination(query) {
+    const limit = Number(query.limit ?? 10);
+    const page = Number(query.page ?? 1);
+    const sort = query.sort ?? 'nome';
+    const direction = query.direction ?? 'asc';
+    if (![10, 25, 50, 100].includes(limit) || !Number.isSafeInteger(page) || page < 1 ||
+        page > 21474836 || !['nome', 'created_at', 'updated_at'].includes(sort) ||
+        !['asc', 'desc'].includes(direction)) return null;
+    return { limit, page, sort, direction };
+}
+
+async function listRecords(req, res, table, columns, joins = '') {
+    const hasPagination = Object.keys(req.query).length > 0;
+    if (!hasPagination) {
+        const result = await pool.query(`SELECT ${columns} FROM ${table} m ${joins} ORDER BY m.nome, m.id`);
+        return res.json({ items: result.rows });
+    }
+    const options = pagination(req.query);
+    if (!options) return res.status(400).json({ error: 'Parâmetros de paginação ou ordenação inválidos.' });
+    const { limit, page, sort, direction } = options;
+    const order = direction === 'asc' ? 'ASC' : 'DESC';
+    const result = await pool.query(
+        `SELECT (SELECT COUNT(*)::int FROM ${table}) AS total,
+            COALESCE((SELECT json_agg(record) FROM
+                (SELECT ${columns} FROM ${table} m ${joins}
+                 ORDER BY m.${sort} ${order} NULLS LAST, m.id ASC LIMIT $1 OFFSET $2) record), '[]'::json) AS items`,
+        [limit, (page - 1) * limit]
+    );
+    return res.json({ items: result.rows[0].items, total: result.rows[0].total, page, limit });
+}
+app.get('/api/authors', createDpopMiddleware(redis), async (req, res, next) => {
+    try {
+        await listRecords(req, res, 'autores', 'm.id, m.nome, m.created_at, m.updated_at');
+    } catch (error) { next(error); }
+});
+
+app.post('/api/authors', createDpopMiddleware(redis), async (req, res, next) => {
+    try {
+        const nome = typeof req.body?.nome === 'string' ? req.body.nome.trim() : '';
+        if (!nome) return res.status(400).json({ error: 'Informe um nome válido.' });
+        const result = await pool.query('INSERT INTO autores (nome) VALUES ($1) RETURNING id, nome, created_at, updated_at', [nome]);
+        res.status(201).json({ item: result.rows[0] });
+    } catch (error) { next(error); }
+});
+
+app.patch('/api/authors/:id', createDpopMiddleware(redis), async (req, res, next) => {
+    try {
+        const id = Number(req.params.id);
+        const nome = typeof req.body?.nome === 'string' ? req.body.nome.trim() : '';
+        if (!Number.isInteger(id) || id < 1 || id > 2147483647 || !nome) {
+            return res.status(400).json({ error: 'Informe um nome válido.' });
+        }
+        const result = await pool.query('UPDATE autores SET nome = $1 WHERE id = $2 RETURNING id, nome, created_at, updated_at', [nome, id]);
+        if (!result.rowCount) return res.status(404).json({ error: 'Autor não encontrado.' });
+        res.json({ item: result.rows[0] });
+    } catch (error) { next(error); }
+});
+app.get('/api/media-types', createDpopMiddleware(redis), async (req, res, next) => {
+    try {
+        await listRecords(req, res, 'tipo_media', 'm.id, m.nome, m.created_at, m.updated_at');
+    } catch (error) {
+        next(error);
+    }
+});
+
+app.post('/api/media-types', createDpopMiddleware(redis), async (req, res, next) => {
+    try {
+        const nome = typeof req.body?.nome === 'string' ? req.body.nome.trim() : '';
+        if (!nome) return res.status(400).json({ error: 'Informe um nome válido.' });
+        const result = await pool.query('INSERT INTO tipo_media (nome) VALUES ($1) RETURNING id, nome, created_at, updated_at', [nome]);
+        res.status(201).json({ item: result.rows[0] });
+    } catch (error) {
+        next(error);
+    }
+});
+app.patch('/api/media-types/:id', createDpopMiddleware(redis), async (req, res, next) => {
+    try {
+        const id = Number(req.params.id);
+        const nome = typeof req.body?.nome === 'string' ? req.body.nome.trim() : '';
+        if (!Number.isInteger(id) || id < 1 || id > 2147483647 || !nome) {
+            return res.status(400).json({ error: 'Informe um nome válido.' });
+        }
+        const result = await pool.query('UPDATE tipo_media SET nome = $1 WHERE id = $2 RETURNING id, nome, created_at, updated_at', [nome, id]);
+        if (!result.rowCount) return res.status(404).json({ error: 'Tipo de mídia não encontrado.' });
+        res.json({ item: result.rows[0] });
+    } catch (error) {
+        next(error);
+    }
+});
+
+app.get('/api/media', createDpopMiddleware(redis), async (req, res, next) => {
+    try {
+        await listRecords(req, res, 'media', 'm.id, m.nome, m.tipo_media, t.nome AS tipo_nome, m.autor_id, a.nome AS autor_nome, m.created_at, m.updated_at', 'LEFT JOIN tipo_media t ON t.id = m.tipo_media LEFT JOIN autores a ON a.id = m.autor_id');
+    } catch (error) {
+        next(error);
+    }
+});
+
+app.post('/api/media', createDpopMiddleware(redis), async (req, res, next) => {
+    try {
+        const nome = typeof req.body?.nome === 'string' ? req.body.nome.trim() : '';
+        const tipoMedia = req.body?.tipoMedia;
+        const autorId = req.body?.autorId;
+        if (!nome || !Number.isInteger(tipoMedia) || tipoMedia < 1 || tipoMedia > 2147483647 ||
+            (autorId != null && (!Number.isInteger(autorId) || autorId < 1 || autorId > 2147483647))) {
+            return res.status(400).json({ error: 'Informe um nome válido e selecione um tipo de mídia.' });
+        }
+        const result = await pool.query(
+            'INSERT INTO media (nome, tipo_media, autor_id) VALUES ($1, $2, $3) RETURNING id, nome, tipo_media, autor_id, created_at, updated_at',
+            [nome, tipoMedia, autorId ?? null]
+        );
+        res.status(201).json({ item: result.rows[0] });
+    } catch (error) {
+        if (error.code === '23503') return res.status(400).json({ error: 'O tipo de mídia ou autor selecionado não existe mais.' });
+        if (error.code === '23505') return res.status(409).json({ error: 'Já existe uma mídia com este nome e tipo.' });
+        next(error);
+    }
+});
+app.patch('/api/media/:id', createDpopMiddleware(redis), async (req, res, next) => {
+    const client = await pool.connect().catch(next);
+    if (!client) return;
+    try {
+        const id = Number(req.params.id);
+        const tipoMedia = req.body?.tipoMedia;
+        const autorId = req.body?.autorId;
+        const nome = typeof req.body?.nome === 'string' ? req.body.nome.trim() : '';
+        if (!Number.isInteger(id) || id < 1 || id > 2147483647 || !Number.isInteger(tipoMedia) ||
+            tipoMedia < 1 || tipoMedia > 2147483647 || !nome ||
+            (autorId != null && (!Number.isInteger(autorId) || autorId < 1 || autorId > 2147483647))) {
+            return res.status(400).json({ error: 'Informe um nome válido e selecione um tipo de mídia.' });
+        }
+        await client.query('BEGIN');
+        await client.query('LOCK TABLE media IN SHARE ROW EXCLUSIVE MODE');
+        const matches = await client.query('SELECT id FROM media WHERE id = $1 FOR UPDATE', [id]);
+        if (matches.rowCount !== 1) {
+            await client.query('ROLLBACK');
+            return res.status(matches.rowCount ? 409 : 404).json({ error: matches.rowCount ? 'O identificador da mídia não é único.' : 'Mídia não encontrada.' });
+        }
+        const result = await client.query(
+            'UPDATE media SET nome = $1, tipo_media = $2, autor_id = CASE WHEN $4 THEN $5 ELSE autor_id END WHERE id = $3 RETURNING id, nome, tipo_media, autor_id, created_at, updated_at',
+            [nome, tipoMedia, id, autorId !== undefined, autorId ?? null]
+        );
+        await client.query('COMMIT');
+        res.json({ item: result.rows[0] });
+    } catch (error) {
+        await client.query('ROLLBACK').catch(() => {});
+        if (error.code === '23503') return res.status(400).json({ error: 'O tipo de mídia ou autor selecionado não existe mais.' });
+        if (error.code === '23505') return res.status(409).json({ error: 'Já existe uma mídia com este nome e tipo.' });
+        next(error);
+    } finally {
+        client.release();
+    }
+});
 app.post('/api/auth/logout', createDpopMiddleware(redis), (req, res, next) => {
     req.session.destroy((error) => {
         if (error) return next(error);
