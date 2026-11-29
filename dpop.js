@@ -20,7 +20,7 @@ function createDpopMiddleware(redis) {
             if (signature.length !== 64 || !verify('sha256', Buffer.from(parts[0] + '.' + parts[1]),
                 { key: publicKey, dsaEncoding: 'ieee-p1363' }, signature)) throw new Error('Invalid signature');
             const now = Math.floor(Date.now() / 1000);
-            const origin = process.env.PUBLIC_ORIGIN || 'http://localhost:5173';
+            const origin = process.env.PUBLIC_ORIGIN || 'http://localhost:3001';
             const expectedUrl = new URL(req.originalUrl, origin);
             expectedUrl.search = '';
             expectedUrl.hash = '';
