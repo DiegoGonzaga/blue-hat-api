@@ -1,3 +1,102 @@
+async function migrateFinanceIds(client) {
+    const legacy = await client.query(
+        `SELECT 1 FROM information_schema.columns
+         WHERE table_schema = current_schema() AND table_name = 'finance_accounts'
+           AND column_name = 'id' AND data_type = 'bigint'`
+    );
+    if (!legacy.rowCount) return;
+
+    // Embed the legacy ID in a version 8 UUID, preserving the order of linked IDs.
+    const legacyUuid = (column, prefix) => `('${prefix}-' || lpad(to_hex(${column} >> 48), 4, '0')
+        || '-8000-8000-' || lpad(to_hex(${column} & 281474976710655), 12, '0'))::uuid`;
+    const accountUuid = column => legacyUuid(column, '00000001');
+    const entryUuid = column => legacyUuid(column, '00000002');
+
+    await client.query(`ALTER TABLE finance_entry_links
+        DROP CONSTRAINT finance_entry_links_user_id_first_id_first_account_id_fkey,
+        DROP CONSTRAINT finance_entry_links_user_id_second_id_second_account_id_fkey,
+        DROP CONSTRAINT finance_entry_links_check,
+        DROP CONSTRAINT finance_entry_links_pkey`);
+    await client.query('ALTER TABLE finance_entries DROP CONSTRAINT finance_entries_user_id_account_id_fkey');
+    await client.query('ALTER TABLE finance_accounts ALTER COLUMN id DROP IDENTITY');
+    await client.query('ALTER TABLE finance_entries ALTER COLUMN id DROP IDENTITY');
+    await client.query(`ALTER TABLE finance_accounts
+        ALTER COLUMN id TYPE UUID USING ${accountUuid('id')}`);
+    await client.query(`ALTER TABLE finance_entries
+        ALTER COLUMN id TYPE UUID USING ${entryUuid('id')},
+        ALTER COLUMN account_id TYPE UUID USING ${accountUuid('account_id')}`);
+    await client.query(`ALTER TABLE finance_entry_links
+        ALTER COLUMN first_id TYPE UUID USING ${entryUuid('first_id')},
+        ALTER COLUMN first_account_id TYPE UUID USING ${accountUuid('first_account_id')},
+        ALTER COLUMN second_id TYPE UUID USING ${entryUuid('second_id')},
+        ALTER COLUMN second_account_id TYPE UUID USING ${accountUuid('second_account_id')}`);
+    await client.query('ALTER TABLE finance_accounts ALTER COLUMN id SET DEFAULT gen_random_uuid()');
+    await client.query(`ALTER TABLE finance_entries
+        ALTER COLUMN id SET DEFAULT gen_random_uuid(),
+        ADD FOREIGN KEY (user_id, account_id) REFERENCES finance_accounts (user_id, id) ON DELETE CASCADE`);
+    await client.query(`ALTER TABLE finance_entry_links
+        ADD PRIMARY KEY (first_id, second_id),
+        ADD CHECK (first_id < second_id AND first_account_id <> second_account_id),
+        ADD FOREIGN KEY (user_id, first_id, first_account_id)
+            REFERENCES finance_entries (user_id, id, account_id) ON DELETE CASCADE,
+        ADD FOREIGN KEY (user_id, second_id, second_account_id)
+            REFERENCES finance_entries (user_id, id, account_id) ON DELETE CASCADE`);
+}
+
+async function replaceLegacyFinanceAccountIds(client) {
+    const legacyPattern = '^00000001-[0-7][0-9a-f]{3}-8000-8000-[0-9a-f]{12}$';
+    const legacy = await client.query(
+        'SELECT 1 FROM finance_accounts WHERE id::text ~ $1 LIMIT 1',
+        [legacyPattern]
+    );
+    if (!legacy.rowCount) return;
+
+    await client.query('LOCK TABLE finance_accounts, finance_entries, finance_entry_links IN ACCESS EXCLUSIVE MODE');
+    await client.query(
+        `CREATE TEMP TABLE finance_account_uuid_map ON COMMIT DROP AS
+         SELECT id AS old_id, gen_random_uuid() AS new_id
+         FROM finance_accounts WHERE id::text ~ $1`,
+        [legacyPattern]
+    );
+    await client.query(`ALTER TABLE finance_entry_links
+        DROP CONSTRAINT finance_entry_links_user_id_first_id_first_account_id_fkey,
+        DROP CONSTRAINT finance_entry_links_user_id_second_id_second_account_id_fkey`);
+    await client.query('ALTER TABLE finance_entries DROP CONSTRAINT finance_entries_user_id_account_id_fkey');
+    await client.query(`UPDATE finance_accounts a SET id = m.new_id
+        FROM pg_temp.finance_account_uuid_map m WHERE a.id = m.old_id`);
+    await client.query(`UPDATE finance_entries e SET account_id = m.new_id
+        FROM pg_temp.finance_account_uuid_map m WHERE e.account_id = m.old_id`);
+    await client.query(`UPDATE finance_entry_links l SET first_account_id = m.new_id
+        FROM pg_temp.finance_account_uuid_map m WHERE l.first_account_id = m.old_id`);
+    await client.query(`UPDATE finance_entry_links l SET second_account_id = m.new_id
+        FROM pg_temp.finance_account_uuid_map m WHERE l.second_account_id = m.old_id`);
+    await client.query(`ALTER TABLE finance_entries
+        ADD FOREIGN KEY (user_id, account_id) REFERENCES finance_accounts (user_id, id) ON DELETE CASCADE`);
+    await client.query(`ALTER TABLE finance_entry_links
+        ADD FOREIGN KEY (user_id, first_id, first_account_id)
+            REFERENCES finance_entries (user_id, id, account_id) ON DELETE CASCADE,
+        ADD FOREIGN KEY (user_id, second_id, second_account_id)
+            REFERENCES finance_entries (user_id, id, account_id) ON DELETE CASCADE`);
+}
+
+async function addFinancePeriodAssignments(client) {
+    await client.query(`CREATE UNIQUE INDEX IF NOT EXISTS finance_credit_periods_owner_id_idx
+        ON finance_credit_periods (user_id, account_id, id)`);
+    await client.query('ALTER TABLE finance_entries ADD COLUMN IF NOT EXISTS credit_period_id UUID');
+    await client.query(`DO $migration$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint WHERE conrelid = 'finance_entries'::regclass
+                    AND conname = 'finance_entries_credit_period_fkey'
+            ) THEN
+                ALTER TABLE finance_entries ADD CONSTRAINT finance_entries_credit_period_fkey
+                    FOREIGN KEY (user_id, account_id, credit_period_id)
+                    REFERENCES finance_credit_periods (user_id, account_id, id);
+            END IF;
+        END;
+        $migration$`);
+}
+
 async function migrateTables(pool) {
     const client = await pool.connect();
     try {
@@ -97,6 +196,61 @@ async function migrateTables(pool) {
             await client.query('CREATE INDEX IF NOT EXISTS reading_history_entry_id_idx ON reading_history (user_media_id, id DESC)');
             await client.query('CREATE INDEX IF NOT EXISTS reading_history_entry_date_idx ON reading_history (user_media_id, read_date DESC, id DESC)');
         }
+        await client.query(`CREATE TABLE IF NOT EXISTS finance_accounts (
+            id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+            user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            name VARCHAR(120) NOT NULL CHECK (btrim(name) <> ''),
+            type TEXT NOT NULL CHECK (type IN ('debit', 'credit')),
+            UNIQUE (user_id, id)
+        )`);
+        await client.query(`CREATE TABLE IF NOT EXISTS finance_entries (
+            id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+            user_id BIGINT NOT NULL,
+            account_id UUID NOT NULL,
+            description VARCHAR(200) NOT NULL CHECK (btrim(description) <> ''),
+            amount NUMERIC(14, 2) NOT NULL CHECK (amount <> 0),
+            occurred_at TIMESTAMPTZ NOT NULL,
+            FOREIGN KEY (user_id, account_id) REFERENCES finance_accounts (user_id, id) ON DELETE CASCADE,
+            UNIQUE (user_id, id, account_id)
+        )`);
+        await client.query(`CREATE INDEX IF NOT EXISTS finance_entries_account_idx
+            ON finance_entries (user_id, account_id, occurred_at DESC, id DESC)`);
+        await client.query('ALTER TABLE finance_entries ADD COLUMN IF NOT EXISTS ofx_key TEXT');
+        await client.query('ALTER TABLE finance_entries ADD COLUMN IF NOT EXISTS exclude_from_total BOOLEAN NOT NULL DEFAULT FALSE');
+        await client.query(`CREATE UNIQUE INDEX IF NOT EXISTS finance_entries_ofx_idx
+            ON finance_entries (account_id, ofx_key)`);
+        await client.query(`CREATE TABLE IF NOT EXISTS finance_entry_links (
+            user_id BIGINT NOT NULL,
+            first_id UUID NOT NULL,
+            first_account_id UUID NOT NULL,
+            second_id UUID NOT NULL,
+            second_account_id UUID NOT NULL,
+            PRIMARY KEY (first_id, second_id),
+            CHECK (first_id < second_id AND first_account_id <> second_account_id),
+            FOREIGN KEY (user_id, first_id, first_account_id)
+                REFERENCES finance_entries (user_id, id, account_id) ON DELETE CASCADE,
+            FOREIGN KEY (user_id, second_id, second_account_id)
+                REFERENCES finance_entries (user_id, id, account_id) ON DELETE CASCADE
+        )`);
+        await migrateFinanceIds(client);
+        await replaceLegacyFinanceAccountIds(client);
+        await client.query(`CREATE TABLE IF NOT EXISTS finance_credit_periods (
+            id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+            user_id BIGINT NOT NULL,
+            account_id UUID NOT NULL,
+            start_date DATE NOT NULL,
+            end_date DATE,
+            CHECK (end_date IS NULL OR end_date >= start_date),
+            FOREIGN KEY (user_id, account_id) REFERENCES finance_accounts (user_id, id) ON DELETE CASCADE
+        )`);
+        await client.query(`CREATE INDEX IF NOT EXISTS finance_credit_periods_account_idx
+            ON finance_credit_periods (user_id, account_id, start_date DESC)`);
+        await client.query('ALTER TABLE finance_credit_periods ADD COLUMN IF NOT EXISTS nickname VARCHAR(120)');
+        await addFinancePeriodAssignments(client);
+        await client.query(`CREATE INDEX IF NOT EXISTS finance_entry_links_first_idx
+            ON finance_entry_links (user_id, first_id)`);
+        await client.query(`CREATE INDEX IF NOT EXISTS finance_entry_links_second_idx
+            ON finance_entry_links (user_id, second_id)`);
         const mediaTables = [];
         for (const table of ['tipo_media', 'media', 'autores', 'colecoes']) {
             const existing = await client.query(
@@ -132,4 +286,4 @@ async function migrateTables(pool) {
     }
 }
 
-module.exports = { migrateTables };
+module.exports = { migrateTables, addFinancePeriodAssignments };
