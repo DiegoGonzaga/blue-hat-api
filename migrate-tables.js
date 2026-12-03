@@ -197,6 +197,34 @@ async function migrateTables(pool) {
             await client.query('CREATE INDEX IF NOT EXISTS reading_history_entry_id_idx ON reading_history (user_media_id, id DESC)');
             await client.query('CREATE INDEX IF NOT EXISTS reading_history_entry_date_idx ON reading_history (user_media_id, read_date DESC, id DESC)');
         }
+        await client.query(`CREATE TABLE IF NOT EXISTS notebooks (
+            id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+            user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            name VARCHAR(120) NOT NULL CHECK (btrim(name) <> ''),
+            description VARCHAR(2000)
+        )`);
+        await client.query('CREATE INDEX IF NOT EXISTS notebooks_user_name_idx ON notebooks (user_id, name, id)');
+        await client.query(`CREATE TABLE IF NOT EXISTS notebook_sections (
+            id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+            notebook_id UUID NOT NULL REFERENCES notebooks(id) ON DELETE CASCADE,
+            name VARCHAR(120) NOT NULL CHECK (btrim(name) <> ''),
+            UNIQUE (notebook_id, id)
+        )`);
+        await client.query(`CREATE TABLE IF NOT EXISTS notebook_sheets (
+            id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+            notebook_id UUID NOT NULL REFERENCES notebooks(id) ON DELETE CASCADE,
+            section_id UUID,
+            title VARCHAR(120) NOT NULL CHECK (btrim(title) <> ''),
+            FOREIGN KEY (notebook_id, section_id) REFERENCES notebook_sections (notebook_id, id) ON DELETE CASCADE
+        )`);
+        await client.query('CREATE INDEX IF NOT EXISTS notebook_sheets_notebook_section_idx ON notebook_sheets (notebook_id, section_id)');
+        await client.query(`CREATE TABLE IF NOT EXISTS notebook_sheet_records (
+            id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+            sheet_id UUID NOT NULL REFERENCES notebook_sheets(id) ON DELETE CASCADE,
+            content TEXT NOT NULL CHECK (btrim(content) <> ''),
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )`);
+        await client.query('CREATE INDEX IF NOT EXISTS notebook_sheet_records_order_idx ON notebook_sheet_records (sheet_id, created_at, id)');
         await client.query(`CREATE TABLE IF NOT EXISTS finance_accounts (
             id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
             user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,

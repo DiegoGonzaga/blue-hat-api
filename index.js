@@ -456,6 +456,7 @@ app.patch('/api/media/:id', createDpopMiddleware(redis), requireAdmin, async (re
 registerAdminRoutes(app, pool, createDpopMiddleware(redis), requireAdmin);
 require('./usage-routes').registerUsageRoutes(app, pool, createDpopMiddleware(redis));
 require('./finance-routes').registerFinanceRoutes(app, pool, createDpopMiddleware(redis));
+require('./notebook-routes').registerNotebookRoutes(app, pool, createDpopMiddleware(redis));
 
 app.post('/api/auth/logout', createDpopMiddleware(redis), (req, res, next) => {
     req.session.destroy((error) => {
