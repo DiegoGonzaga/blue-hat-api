@@ -160,6 +160,7 @@ async function migrateTables(pool) {
             }
             await client.query('ALTER TABLE media ADD COLUMN IF NOT EXISTS colecao_id INTEGER REFERENCES colecoes(id)');
             await client.query('ALTER TABLE media ADD COLUMN IF NOT EXISTS ordem_colecao INTEGER');
+            await client.query("ALTER TABLE media ADD COLUMN IF NOT EXISTS nomes_secundarios TEXT[] NOT NULL DEFAULT '{}'");
             const orderConstraint = await client.query(
                 "SELECT 1 FROM pg_constraint WHERE conrelid = to_regclass(format('%I.%I', current_schema(), 'media')) AND conname = 'media_ordem_colecao_valida' AND contype = 'c'"
             );
