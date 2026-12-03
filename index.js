@@ -457,6 +457,7 @@ registerAdminRoutes(app, pool, createDpopMiddleware(redis), requireAdmin);
 require('./usage-routes').registerUsageRoutes(app, pool, createDpopMiddleware(redis));
 require('./finance-routes').registerFinanceRoutes(app, pool, createDpopMiddleware(redis));
 require('./notebook-routes').registerNotebookRoutes(app, pool, createDpopMiddleware(redis));
+require('./game-routes').registerGameRoutes(app, pool, createDpopMiddleware(redis), requireAdmin);
 
 app.post('/api/auth/logout', createDpopMiddleware(redis), (req, res, next) => {
     req.session.destroy((error) => {

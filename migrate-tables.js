@@ -197,6 +197,37 @@ async function migrateTables(pool) {
             await client.query('CREATE INDEX IF NOT EXISTS reading_history_entry_id_idx ON reading_history (user_media_id, id DESC)');
             await client.query('CREATE INDEX IF NOT EXISTS reading_history_entry_date_idx ON reading_history (user_media_id, read_date DESC, id DESC)');
         }
+        await client.query(`CREATE TABLE IF NOT EXISTS games (
+            id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+            title VARCHAR(200) NOT NULL CHECK (btrim(title) <> ''),
+            platform VARCHAR(120),
+            module_key TEXT UNIQUE CHECK (module_key IN ('tibia', 'pokemon'))
+        )`);
+        await client.query(`INSERT INTO games (title, module_key) VALUES ('Tibia', 'tibia'), ('Pokémon', 'pokemon')
+            ON CONFLICT (module_key) DO NOTHING`);
+        await client.query(`CREATE TABLE IF NOT EXISTS user_games (
+            id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+            user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            title VARCHAR(200) NOT NULL CHECK (btrim(title) <> ''),
+            platform VARCHAR(120),
+            status TEXT NOT NULL DEFAULT 'planned'
+                CHECK (status IN ('planned', 'playing', 'paused', 'completed', 'dropped'))
+        )`);
+        await client.query('CREATE INDEX IF NOT EXISTS user_games_user_title_idx ON user_games (user_id, title, id)');
+        await client.query('ALTER TABLE user_games ADD COLUMN IF NOT EXISTS game_id UUID REFERENCES games(id)');
+        await client.query('CREATE UNIQUE INDEX IF NOT EXISTS user_games_user_game_idx ON user_games (user_id, game_id)');
+        await client.query(`WITH matches AS (
+            SELECT DISTINCT ON (u.user_id, g.id) u.id, g.id AS game_id
+            FROM user_games u JOIN games g ON g.module_key = CASE
+                WHEN lower(btrim(u.title)) = 'tibia' THEN 'tibia'
+                WHEN lower(btrim(u.title)) IN ('pokemon', 'pokémon') THEN 'pokemon'
+            END
+            WHERE u.game_id IS NULL AND NOT EXISTS (
+                SELECT 1 FROM user_games linked WHERE linked.user_id = u.user_id AND linked.game_id = g.id
+            )
+            ORDER BY u.user_id, g.id, u.id
+        )
+        UPDATE user_games u SET game_id = matches.game_id FROM matches WHERE u.id = matches.id`);
         await client.query(`CREATE TABLE IF NOT EXISTS notebooks (
             id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
             user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
